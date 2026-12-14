@@ -1,6 +1,6 @@
 {
   "name": "reflect-sync",
-  "version": "0.17.0",
+  "version": "0.18.0",
   "description": "Fast bidirectional file synchronization using rsync and sqlite",
   "type": "module",
   "main": "dist/index.js",
@@ -55,7 +55,7 @@
     "sanity": "pnpm format:check && pnpm typecheck && pnpm lint && pnpm test"
   },
   "engines": {
-    "node": ">=22.12.0"
+    "node": ">=22.13.0"
   },
   "files": [
     "bin/*.mjs",
@@ -108,7 +108,7 @@
     "rollup": "^4.63.1",
     "tsx": "^4.23.13",
     "typescript": "^5.9.3",
-    "vitest": "^4.1.11"
+    "vitest": "^4.1.12"
   },
   "author": "William Stein (wstein@sagemath.com)",
   "repository": {

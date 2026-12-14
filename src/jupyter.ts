@@ -1,4 +1,8 @@
 import { execFile, spawn, type ChildProcess } from "node:child_process";
+import {
+  progressLineSplitter,
+  type JupyterProgress,
+} from "./jupyter-progress.js";
 import { promisify } from "node:util";
 import { createHash, randomUUID } from "node:crypto";
 import {
@@ -132,6 +136,7 @@ async function command(
   input: string | Uint8Array = "",
   timeout = 20000,
   trustNewHost = false,
+  onProgress?: JupyterProgress,
 ): Promise<string> {
   return await new Promise((resolveResult, reject) => {
     const child = spawn(
@@ -153,9 +158,10 @@ async function command(
       output += d;
       if (output.length > 1024 * 1024) child.kill("SIGKILL");
     });
-    child.stderr.on("data", (d) => {
-      error = (error + d).slice(-8000);
+    const stderr = progressLineSplitter(onProgress, (text) => {
+      error = (error + text).slice(-8000);
     });
+    child.stderr.on("data", (d) => stderr.push(String(d)));
     child.stdin.on("error", () => undefined);
     child.stdin.end(input);
     child.once("error", (e) => {
@@ -164,6 +170,7 @@ async function command(
     });
     child.once("close", (code) => {
       clearTimeout(timer);
+      stderr.flush();
       if (code === 0) resolveResult(output);
       else
         reject(
@@ -240,12 +247,15 @@ async function rpc<T = RemoteState>(
   script: string,
   request: unknown,
   timeout?: number,
+  onProgress?: JupyterProgress,
 ): Promise<T> {
   const output = await command(
     host,
     [script],
     JSON.stringify(request),
     timeout,
+    false,
+    onProgress,
   );
   const result = JSON.parse(output);
   if (result.error) throw Error(result.error);
@@ -257,13 +267,16 @@ export async function prepareJupyter(
   environment: string,
   uvPath?: string,
   recipe = "python",
+  onProgress?: JupyterProgress,
 ): Promise<JupyterTarget> {
   validateTargetName(environment);
   if (!["python", "pytorch-cu128"].includes(recipe))
     throw Error("Unknown kernel recipe");
+  onProgress?.("connect", `Connecting to ${host}`);
   const platform = (await command(host, ["uname", "-sm"])).trim();
   if (!/^Linux (x86_64|aarch64)$/.test(platform))
     throw Error(`Unsupported remote platform: ${platform}`);
+  onProgress?.("uv", `Installing the uv package manager on ${host}`);
   const uv = await installFile(
     host,
     uvPath
@@ -272,6 +285,7 @@ export async function prepareJupyter(
     "-uv",
     true,
   );
+  onProgress?.("runtime", "Checking for Python 3 (installing it if missing)");
   await command(
     host,
     [
@@ -305,6 +319,7 @@ trap - EXIT HUP INT TERM
     script,
     { operation: "prepare", environment, uv, recipe },
     600000,
+    onProgress,
   );
   return { host, environment, python: result.python };
 }
