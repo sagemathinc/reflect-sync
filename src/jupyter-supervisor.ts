@@ -20,6 +20,11 @@ def write(path, value):
     os.chmod(tmp, 0o600)
     os.replace(tmp, path)
 
+def progress(step, message):
+    # one line the local side recognizes and shows; see jupyter-progress.ts
+    sys.stderr.write("REFLECT-PROGRESS " + json.dumps({"step": step, "message": message}) + "\n")
+    sys.stderr.flush()
+
 def read(path):
     return json.loads(path.read_text())
 
@@ -231,6 +236,7 @@ finally:
                 previous = read(marker).get("recipe") if marker.exists() else None
                 if previous != recipe:
                     raise ValueError("Environment already exists with another recipe; choose a new environment name")
+                progress("reuse", "Using the existing environment " + environment.name)
                 main({"operation": "validate", "python": str(python)})
                 return {"python": str(python), "environment": environment.name}
             if os.path.lexists(environment):
@@ -239,14 +245,21 @@ finally:
             versions.mkdir(exist_ok=True, mode=0o700)
             version = versions / (environment.name + "-" + str(uuid.uuid4()))
             try:
+                progress("venv", "Creating the Python environment " + environment.name)
                 subprocess.run([uv, "venv", "--python", sys.executable, str(version)], check=True, stdout=sys.stderr)
                 python = version / "bin/python"
+                progress("jupyter", "Installing the Jupyter kernel (ipykernel, ipywidgets)")
                 subprocess.run([uv, "pip", "install", "--python", str(python), "ipykernel==6.30.1", "ipywidgets==8.1.7"], check=True, stdout=sys.stderr)
                 if recipe == "pytorch-cu128":
+                    progress("gpu", "Checking the GPU with nvidia-smi")
                     subprocess.run(["nvidia-smi"], check=True, timeout=20, stdout=sys.stderr)
+                    progress("numpy", "Installing NumPy")
                     subprocess.run([uv, "pip", "install", "--python", str(python), "numpy==2.2.6"], check=True, stdout=sys.stderr)
+                    progress("torch", "Installing PyTorch for CUDA 12.8 (several GB; usually under a minute)")
                     subprocess.run([uv, "pip", "install", "--python", str(python), "torch==2.8.0", "--index-url", "https://download.pytorch.org/whl/cu128"], check=True, stdout=sys.stderr)
+                    progress("gpu-test", "Testing PyTorch on the GPU")
                     subprocess.run([str(python), "-c", "import torch; assert torch.cuda.is_available(); x=torch.ones((32,32),device='cuda'); assert (x@x).sum().item()==32768; torch.cuda.synchronize()"], check=True, timeout=60, stdout=sys.stderr)
+                progress("validate", "Checking that the kernel starts")
                 main({"operation": "validate", "python": str(python)})
                 write(version / "reflect-ready.json", {"recipe": recipe})
                 environment.symlink_to(version, target_is_directory=True)

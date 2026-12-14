@@ -1,4 +1,5 @@
 import type { Command } from "commander";
+import { fileProgress } from "./jupyter-progress.js";
 import { table, output, batch } from "./cli-output.js";
 import {
   defaultLauncherArgv,
@@ -161,8 +162,13 @@ export function registerJupyterCommands(program: Command): void {
     .option("--kernel <path>", "existing remote kernel.json (any language)")
     .option("--uv <path>", "local bootstrap executable override")
     .option("--recipe <recipe>", "python or pytorch-cu128", "python")
+    .option(
+      "--progress-file <path>",
+      "append one JSON line per setup step to this file while running",
+    )
     .action(async (name: string, opts) => {
       opts.target = name;
+      const progress = fileProgress(opts.progressFile);
       if (opts.python && opts.kernel)
         throw Error("Choose a Python interpreter or a kernelspec, not both");
       await assertJupyterNameAvailable(opts.target);
@@ -179,7 +185,9 @@ export function registerJupyterCommands(program: Command): void {
               opts.environment,
               opts.uv,
               opts.recipe,
+              progress,
             );
+      progress?.("register", `Registering the kernel reflect-${opts.target}`);
       const path = await registerJupyterTarget(
         opts.target,
         target,
@@ -206,9 +214,19 @@ export function registerJupyterCommands(program: Command): void {
       "local uv executable matching the remote Linux architecture",
     )
     .option("--recipe <recipe>", "python or pytorch-cu128", "python")
+    .option(
+      "--progress-file <path>",
+      "append one JSON line per setup step to this file while running",
+    )
     .action(async (opts) => {
       output(
-        await prepareJupyter(opts.host, opts.environment, opts.uv, opts.recipe),
+        await prepareJupyter(
+          opts.host,
+          opts.environment,
+          opts.uv,
+          opts.recipe,
+          fileProgress(opts.progressFile),
+        ),
         opts.json,
         "Jupyter Environment Ready",
       );

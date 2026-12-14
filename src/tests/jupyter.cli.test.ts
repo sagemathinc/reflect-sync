@@ -1,8 +1,13 @@
 import { Command } from "commander";
 import { beforeEach, afterEach, expect, it, vi } from "vitest";
 import { registerJupyterCommands } from "../jupyter-cli.js";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
   listJupyterSessions,
+  prepareJupyter,
+  registerJupyterTarget,
   listJupyterTargets,
   probeJupyter,
   jupyterSessionCommand,
@@ -118,3 +123,37 @@ it.each(["status", "interrupt", "stop"])(
     expect(JSON.parse(stdout)).toEqual({ status: "stopped" });
   },
 );
+
+it("reports setup steps to --progress-file, ending with registration", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "reflect-cli-progress-"));
+  try {
+    const file = join(dir, "progress.jsonl");
+    vi.mocked(prepareJupyter).mockImplementation(
+      async (host, environment, _uv, _recipe, progress) => {
+        progress?.("torch", "Installing PyTorch");
+        return { host, environment, python: "/py" } as any;
+      },
+    );
+    vi.mocked(registerJupyterTarget).mockResolvedValue("/kernels/reflect-gpu");
+    await run(
+      "target",
+      "add",
+      "gpu",
+      "--json",
+      "--host",
+      "gpu-host",
+      "--recipe",
+      "pytorch-cu128",
+      "--progress-file",
+      file,
+    );
+    const steps = (await readFile(file, "utf8"))
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line).step);
+    expect(steps).toEqual(["torch", "register"]);
+    expect(JSON.parse(stdout).kernel).toBe("reflect-gpu");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
