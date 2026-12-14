@@ -3,7 +3,7 @@
 All notable changes to ReflectSync are recorded here. The project follows
 semantic versioning while its public interfaces remain pre-1.0.
 
-## [Unreleased]
+## [0.18.0] - 2026-12-14
 
 - `jupyter target add` and `jupyter environment prepare` take
   `--progress-file <path>` and append one JSON line per setup step
@@ -11,6 +11,8 @@ semantic versioning while its public interfaces remain pre-1.0.
   numpy, torch, gpu-test, validate or reuse, register), so a caller can show
   what a long setup is doing while it runs. The remote helper reports its
   steps on stderr.
+- Security floors for dev tooling (cross-spawn, vite, vitest, minimatch,
+  terser, serialize-javascript); the oldest supported Node is 22.13.0.
 
 ## [0.17.0] - Unreleased
 
