@@ -1,4 +1,4 @@
-import { spawnSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -41,6 +41,38 @@ describe("Jupyter setup progress", () => {
     stderr.push(`${PROGRESS_PREFIX}{"step":"x","message":"y"}\n`);
     expect(other).toContain(PROGRESS_PREFIX);
   });
+
+  it("holds no output without a reporter, and little with one", () => {
+    const big = "x".repeat(8 * 1024 * 1024); // one unterminated 8 MiB line
+    const seen: number[] = [];
+    const plain = progressLineSplitter(undefined, (text) =>
+      seen.push(text.length),
+    );
+    plain.push(big);
+    expect(seen).toEqual([big.length]); // passed on at once, not held
+    seen.length = 0;
+    const steps: string[] = [];
+    const reporting = progressLineSplitter(
+      (step) => steps.push(step),
+      (text) => seen.push(text.length),
+    );
+    reporting.push(big.slice(0, 100 * 1024));
+    // an over-long line without a newline is passed on, not held
+    expect(seen.reduce((a, b) => a + b, 0)).toBe(100 * 1024);
+    reporting.push(
+      `\n${PROGRESS_PREFIX}${JSON.stringify({ step: "uv", message: "m" })}\n`,
+    );
+    expect(steps).toEqual(["uv"]);
+  });
+
+  it.runIf(process.platform === "linux")(
+    "never writes progress to a FIFO (it would block without a reader)",
+    () => {
+      const fifo = join(root, "fifo");
+      execFileSync("mkfifo", [fifo]);
+      expect(fileProgress(fifo)).toBeUndefined();
+    },
+  );
 
   it("appends one JSON line per step to a progress file", async () => {
     const path = join(root, "progress.jsonl");
