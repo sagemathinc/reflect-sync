@@ -5,9 +5,11 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { JUPYTER_SUPERVISOR } from "../jupyter-supervisor.js";
 
-// The real remote helper preparing an environment, with a uv, an nvidia-smi
-// and an environment python that only record how they were called, and
-// stub packages standing in for what the machine's Python has installed.
+// The real remote helper preparing an environment, with a fake uv, nvidia-smi
+// and environment python that record how they were called. Stub packages on
+// PYTHONPATH stand in for what the machine's Python has installed. Like a
+// real venv, an environment's python sees them only if it was made with
+// --system-site-packages, and sees what uv pip installed into it.
 describe.runIf(process.platform === "linux")(
   "managed Jupyter environments",
   () => {
@@ -22,17 +24,47 @@ describe.runIf(process.platform === "linux")(
       stubs = join(root, "site");
       await writeFile(helper, JUPYTER_SUPERVISOR);
       await mkdir(join(root, "bin"));
-      // uv venv makes an environment whose python records its calls
       await writeFile(
         join(root, "bin/uv"),
-        `#!/bin/sh
+        String.raw`#!/bin/sh
 echo "uv $*" >>"$CALLS"
 if [ "$1" = venv ]; then
   for dir; do :; done
-  mkdir -p "$dir/bin"
+  mkdir -p "$dir/bin" "$dir/site"
   touch "$dir/pyvenv.cfg"
-  printf '#!/bin/sh\\necho "python VIRTUAL_ENV=$VIRTUAL_ENV PATH=$PATH"  >>"$CALLS"\\n' >"$dir/bin/python"
+  case " $* " in *" --system-site-packages "*) touch "$dir/system";; esac
+  case " $* " in *" --seed "*) mkdir -p "$dir/site/pip";; esac
+  cat >"$dir/bin/python" <<'PY'
+#!/bin/sh
+here=$(cd "$(dirname "$0")/.." && pwd)
+echo "python VIRTUAL_ENV=$VIRTUAL_ENV PATH=$PATH $1 $2" | head -c 300 >>"$CALLS"; echo >>"$CALLS"
+if [ "$1" = -m ] && [ "$2" = pip ]; then test -d "$here/site/pip"; exit; fi
+if [ "$1" = -c ] && printf %s "$2" | grep -q importlib; then
+  machine=""; [ -e "$here/system" ] && machine=":$PYTHONPATH"
+  PYTHONPATH="$here/site$machine" exec python3 "$@"
+fi
+exit 0
+PY
   chmod +x "$dir/bin/python"
+fi
+if [ "$1" = pip ]; then
+  site="$(dirname "$4")/../site"
+  shift 4
+  for spec; do
+    case "$spec" in
+      pip) mkdir -p "$site/pip";;
+      *==*)
+        n=$(printf %s "$spec" | cut -d= -f1); v=$(printf %s "$spec" | cut -d= -f3)
+        case " $SKIP " in *" $n "*) continue;; esac
+        mkdir -p "$site/$n"
+        if [ "$n" = torch ]; then
+          printf '__version__ = "%s+cu128"\nclass version:\n    cuda = "12.8"\n' "$v" >"$site/$n/__init__.py"
+        else
+          printf '__version__ = "%s"\n' "$v" >"$site/$n/__init__.py"
+        fi
+        if [ "$n" = ipykernel ]; then mkdir -p "$site/jupyter_client"; touch "$site/jupyter_client/__init__.py"; fi;;
+    esac
+  done
 fi
 `,
         { mode: 0o700 },
@@ -52,10 +84,11 @@ fi
       }
     }
     let stderr = "";
-    function rpc(request: object) {
+    function rpc(request: object, extra: Record<string, string> = {}) {
       const result = spawnSync("python3", [helper], {
         env: {
           ...process.env,
+          ...extra,
           HOME: root,
           CALLS: log,
           PATH: `${join(root, "bin")}:${process.env.PATH}`,
@@ -84,6 +117,8 @@ fi
       await base({
         ipykernel: '__version__ = "6.30.1"\n',
         ipywidgets: '__version__ = "8.1.7"\n',
+        jupyter_client: '__version__ = "8.6.3"\n',
+        numpy: '__version__ = "2.2.6"\n',
         torch:
           '__version__ = "2.8.0+cu128"\nclass version:\n    cuda = "12.8"\n',
       });
@@ -140,6 +175,8 @@ fi
       await base({
         ipykernel: '__version__ = "6.30.1"\n',
         ipywidgets: '__version__ = "8.1.7"\n',
+        jupyter_client: '__version__ = "8.6.3"\n',
+        numpy: '__version__ = "2.2.6"\n',
         torch:
           '__version__ = "2.8.0+cu126"\nclass version:\n    cuda = "12.6"\n',
       });
@@ -156,6 +193,82 @@ fi
       expect(progress().find((p) => p.step === "torch")?.message).toContain(
         "this machine's Python has CUDA 12.6, not 12.8",
       );
+    });
+
+    const machine = (numpy?: string) => ({
+      ipykernel: '__version__ = "6.30.1"\n',
+      ipywidgets: '__version__ = "8.1.7"\n',
+      jupyter_client: '__version__ = "8.6.3"\n',
+      torch: '__version__ = "2.8.0+cu128"\nclass version:\n    cuda = "12.8"\n',
+      ...(numpy ? { numpy: `__version__ = "${numpy}"\n` } : {}),
+    });
+
+    it("installs just the pinned NumPy over the machine's PyTorch when its NumPy differs", async () => {
+      await base(machine("2.1.2"));
+      rpc({
+        operation: "prepare",
+        environment: "gpu",
+        uv: uv(),
+        recipe: "pytorch-cu128",
+      });
+      const uvCalls = (await calls("uv ")).join("\n");
+      expect(uvCalls).toContain("numpy==2.2.6");
+      expect(uvCalls).not.toContain("torch==");
+      expect(progress().map((p) => p.message)).toContain(
+        "Installing NumPy 2.2.6 (this machine has 2.1.2)",
+      );
+    });
+
+    it("(control) installs nothing when the machine's NumPy is the pinned one, and only NumPy when it has none", async () => {
+      await base(machine("2.2.6"));
+      rpc({
+        operation: "prepare",
+        environment: "gpu",
+        uv: uv(),
+        recipe: "pytorch-cu128",
+      });
+      expect(await calls("uv pip")).toEqual([]);
+      await rm(join(stubs, "numpy"), { recursive: true });
+      rpc({
+        operation: "prepare",
+        environment: "gpu2",
+        uv: uv(),
+        recipe: "pytorch-cu128",
+      });
+      expect((await calls("uv pip")).join("\n")).toMatch(/numpy==2.2.6$/);
+    });
+
+    it("refuses to publish an environment that ended up without a pinned version", async () => {
+      await base(machine("2.1.2"));
+      const result = rpc(
+        {
+          operation: "prepare",
+          environment: "gpu",
+          uv: uv(),
+          recipe: "pytorch-cu128",
+        },
+        { SKIP: "numpy" },
+      );
+      expect(result.error).toContain("numpy is 2.1.2, not 2.2.6");
+      expect(rpc({ operation: "kernels" })).toEqual([]);
+    });
+
+    it("adds pip to an existing environment that has none (made before environments got pip)", async () => {
+      const { python } = rpc({
+        operation: "prepare",
+        environment: "py",
+        uv: uv(),
+      });
+      await rm(join(python, "../../site/pip"), { recursive: true });
+      rpc({ operation: "prepare", environment: "py", uv: uv() });
+      expect(await calls("uv pip install")).toEqual([
+        expect.stringMatching(/ipykernel==/),
+        expect.stringMatching(/--python \S+ pip$/),
+      ]);
+      expect(progress().map((p) => p.step)).toContain("pip");
+      // (control) once it has pip, nothing more is installed
+      rpc({ operation: "prepare", environment: "py", uv: uv() });
+      expect(await calls("uv pip install")).toHaveLength(2);
     });
 
     it("runs a managed environment's kernel with the environment activated", async () => {

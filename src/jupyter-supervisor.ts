@@ -47,7 +47,7 @@ def unmet(base, pins):
     # why the machine's packages can't be reused (None: they can)
     for package, wanted in pins.items():
         if package == "numpy":
-            continue  # torch brings its own; the pin is for a fresh install
+            continue  # checked on its own: installing just NumPy takes seconds
         have = base.get(package)
         if package == "torch" and have:
             have = have.split("+")[0]
@@ -56,13 +56,31 @@ def unmet(base, pins):
             return "this machine's Python has " + (what + " " + have if have else "no " + what) + ", not " + wanted
     return None
 
-def base_packages():
-    code = "import importlib, json\nout = {}\nfor m in ('ipykernel', 'ipywidgets', 'torch'):\n    try:\n        x = importlib.import_module(m)\n        out[m] = getattr(x, '__version__', None)\n        if m == 'torch':\n            out['cuda'] = getattr(getattr(x, 'version', None), 'cuda', None)\n    except Exception:\n        pass\nprint(json.dumps(out))"
+def packages(python):
+    # the versions an interpreter has (a missing package is absent)
+    code = "import importlib, json\nout = {}\nfor m in ('ipykernel', 'ipywidgets', 'jupyter_client', 'numpy', 'torch'):\n    try:\n        x = importlib.import_module(m)\n        out[m] = getattr(x, '__version__', None) or '?'\n        if m == 'torch':\n            out['cuda'] = getattr(getattr(x, 'version', None), 'cuda', None)\n    except Exception:\n        pass\nprint(json.dumps(out))"
     try:
-        result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=180)
+        result = subprocess.run([str(python), "-c", code], capture_output=True, text=True, timeout=180)
         return json.loads(result.stdout.strip().splitlines()[-1])
     except Exception:
         return {}
+
+def jupyter_unmet(have):
+    # the validation handshake needs jupyter_client too (ipykernel's dependency)
+    return unmet(have, JUPYTER_PINS) or (None if have.get("jupyter_client") else "this machine's Python has no jupyter_client")
+
+def recipe_mismatch(have, recipe):
+    # what a finished environment lacks (None: it has every pin of its recipe)
+    pins = dict(JUPYTER_PINS)
+    if recipe == "pytorch-cu128":
+        pins.update(TORCH_PINS)
+    for package, wanted in pins.items():
+        actual = have.get(package)
+        if package == "torch" and actual:
+            actual = actual.split("+")[0]
+        if actual != wanted:
+            return package + " is " + str(actual or "missing") + ", not " + wanted
+    return None
 
 def kernel_environment(python, env):
     # A managed environment's kernel runs with it activated, so pip, uv pip and
@@ -284,39 +302,58 @@ finally:
                 if previous != recipe:
                     raise ValueError("Environment already exists with another recipe; choose a new environment name")
                 progress("reuse", "Using the existing environment " + environment.name)
+                # one made before environments were seeded with pip: add it,
+                # so pip install and %pip in the notebook use this environment
+                if subprocess.run([str(python), "-m", "pip", "--version"], capture_output=True).returncode != 0:
+                    progress("pip", "Adding pip to the environment " + environment.name)
+                    subprocess.run([uv, "pip", "install", "--python", str(python), "pip"], check=True, stdout=sys.stderr)
                 main({"operation": "validate", "python": str(python)})
                 return {"python": str(python), "environment": environment.name}
             if os.path.lexists(environment):
                 raise ValueError("Environment name already exists but is not ready; choose a new environment name")
             started = time.time()
-            base = base_packages()
-            jupyter_unmet = unmet(base, JUPYTER_PINS)
-            torch_unmet = jupyter_unmet or unmet(base, TORCH_PINS)
-            reuse_jupyter = jupyter_unmet is None
-            reuse_torch = recipe == "pytorch-cu128" and torch_unmet is None
+            base = packages(sys.executable)
+            why_not_jupyter = jupyter_unmet(base)
             versions = ROOT / "environment-versions"
             versions.mkdir(exist_ok=True, mode=0o700)
             version = versions / (environment.name + "-" + str(uuid.uuid4()))
             try:
                 progress("venv", "Creating the Python environment " + environment.name)
-                # --seed: pip in the environment, so pip install and %pip work
-                venv = [uv, "venv", "--seed", "--python", sys.executable]
-                if reuse_jupyter:
-                    venv.append("--system-site-packages")
-                subprocess.run(venv + [str(version)], check=True, stdout=sys.stderr)
                 python = version / "bin/python"
+                def create(system_site_packages):
+                    # --seed: pip in the environment, so pip install and %pip work
+                    venv = [uv, "venv", "--seed", "--python", sys.executable]
+                    if system_site_packages:
+                        venv.append("--system-site-packages")
+                    subprocess.run(venv + [str(version)], check=True, stdout=sys.stderr)
+                    return packages(python) if system_site_packages else {}
+                have = create(why_not_jupyter is None)
+                if why_not_jupyter is None:
+                    # what the new environment actually sees: not the packages
+                    # of a virtual environment the machine's python3 belongs to
+                    why_not_jupyter = jupyter_unmet(have)
+                    if why_not_jupyter is not None:
+                        why_not_jupyter = "this machine's packages aren't visible from a new environment"
+                        shutil.rmtree(version)
+                        have = create(False)
+                reuse_jupyter = why_not_jupyter is None
+                torch_unmet = why_not_jupyter or unmet(have, TORCH_PINS)
+                reuse_torch = recipe == "pytorch-cu128" and torch_unmet is None
                 if reuse_jupyter:
                     progress("jupyter", "Using the Jupyter kernel already installed on this machine")
                 else:
                     # said, not silent: a machine that stopped matching makes
                     # every new environment slow
-                    progress("jupyter", "Installing the Jupyter kernel (" + jupyter_unmet + ", so it can't be reused)")
+                    progress("jupyter", "Installing the Jupyter kernel (" + why_not_jupyter + ", so it can't be reused)")
                     subprocess.run([uv, "pip", "install", "--python", str(python)] + [k + "==" + v for k, v in JUPYTER_PINS.items()], check=True, stdout=sys.stderr)
                 if recipe == "pytorch-cu128":
                     progress("gpu", "Checking the GPU with nvidia-smi")
                     subprocess.run(["nvidia-smi"], check=True, timeout=20, stdout=sys.stderr)
                     if reuse_torch:
-                        progress("torch", "Using PyTorch " + str(base.get("torch")) + " already installed on this machine")
+                        progress("torch", "Using PyTorch " + str(have.get("torch")) + " already installed on this machine")
+                        if have.get("numpy") != TORCH_PINS["numpy"]:
+                            progress("numpy", "Installing NumPy " + TORCH_PINS["numpy"] + " (this machine has " + (have.get("numpy") or "none") + ")")
+                            subprocess.run([uv, "pip", "install", "--python", str(python), "numpy==" + TORCH_PINS["numpy"]], check=True, stdout=sys.stderr)
                     else:
                         progress("numpy", "Installing NumPy")
                         subprocess.run([uv, "pip", "install", "--python", str(python), "numpy==" + TORCH_PINS["numpy"]], check=True, stdout=sys.stderr)
@@ -325,6 +362,10 @@ finally:
                     progress("gpu-test", "Testing PyTorch on the GPU")
                     subprocess.run([str(python), "-c", "import torch; assert torch.cuda.is_available(); x=torch.ones((32,32),device='cuda'); assert (x@x).sum().item()==32768; torch.cuda.synchronize()"], check=True, timeout=60, stdout=sys.stderr)
                 progress("validate", "Checking that the kernel starts")
+                # every pin of the recipe, however it was met
+                mismatch = recipe_mismatch(packages(python), recipe)
+                if mismatch:
+                    raise RuntimeError("The new environment doesn't have its pinned packages: " + mismatch)
                 main({"operation": "validate", "python": str(python)})
                 seconds = round(time.time() - started, 1)
                 write(version / "reflect-ready.json", {"recipe": recipe, "systemSitePackages": reuse_jupyter, "reused": {"jupyter": reuse_jupyter, "torch": reuse_torch}, "setupSeconds": seconds})
