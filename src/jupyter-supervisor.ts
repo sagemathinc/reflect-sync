@@ -28,6 +28,30 @@ def progress(step, message):
 def read(path):
     return json.loads(path.read_text())
 
+# The exact Jupyter packages every environment gets, and the PyTorch build of
+# the GPU recipe. A machine whose Python already has them (e.g. RunPod's
+# PyTorch images) gets an environment that reuses them (system site packages)
+# instead of copying gigabytes, which takes minutes on a network disk.
+JUPYTER_PINS = {"ipykernel": "6.30.1", "ipywidgets": "8.1.7"}
+TORCH_PIN = ("2.8.0", "12.8")
+
+def base_packages():
+    code = "import importlib, json\nout = {}\nfor m in ('ipykernel', 'ipywidgets', 'torch'):\n    try:\n        x = importlib.import_module(m)\n        out[m] = getattr(x, '__version__', None)\n        if m == 'torch':\n            out['cuda'] = getattr(getattr(x, 'version', None), 'cuda', None)\n    except Exception:\n        pass\nprint(json.dumps(out))"
+    try:
+        result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=180)
+        return json.loads(result.stdout.strip().splitlines()[-1])
+    except Exception:
+        return {}
+
+def kernel_environment(python, env):
+    # A managed environment's kernel runs with it activated, so pip, uv pip and
+    # python in the notebook's shell commands use the kernel's environment.
+    venv = pathlib.Path(python).parent.parent
+    if (venv / "pyvenv.cfg").exists():
+        env["VIRTUAL_ENV"] = str(venv)
+        env["PATH"] = str(venv / "bin") + os.pathsep + env.get("PATH", "")
+    return env
+
 def locked(path):
     lock = open(path, "a+")
     fcntl.flock(lock, fcntl.LOCK_EX)
@@ -96,7 +120,9 @@ def guard_kernel(directory):
         if spec:
             argv = [x.replace("{connection_file}", str(directory / "kernel.json")).replace("{resource_dir}", spec.get("resource_dir", "")) for x in spec["argv"]]
             env.update({k: string.Template(v).safe_substitute(os.environ) for k, v in spec.get("env", {}).items()})
-        else: argv = [request["python"], "-m", "ipykernel_launcher", "-f", str(directory / "kernel.json")]
+        else:
+            argv = [request["python"], "-m", "ipykernel_launcher", "-f", str(directory / "kernel.json")]
+            kernel_environment(request["python"], env)
         process = subprocess.Popen(argv, env=env, stdin=subprocess.DEVNULL, preexec_fn=child_signals)
         while True:
             code = process.poll()
@@ -241,27 +267,40 @@ finally:
                 return {"python": str(python), "environment": environment.name}
             if os.path.lexists(environment):
                 raise ValueError("Environment name already exists but is not ready; choose a new environment name")
+            base = base_packages()
+            reuse_jupyter = all(base.get(k) == v for k, v in JUPYTER_PINS.items())
+            reuse_torch = reuse_jupyter and recipe == "pytorch-cu128" and str(base.get("torch") or "").split("+")[0] == TORCH_PIN[0] and base.get("cuda") == TORCH_PIN[1]
             versions = ROOT / "environment-versions"
             versions.mkdir(exist_ok=True, mode=0o700)
             version = versions / (environment.name + "-" + str(uuid.uuid4()))
             try:
                 progress("venv", "Creating the Python environment " + environment.name)
-                subprocess.run([uv, "venv", "--python", sys.executable, str(version)], check=True, stdout=sys.stderr)
+                # --seed: pip in the environment, so pip install and %pip work
+                venv = [uv, "venv", "--seed", "--python", sys.executable]
+                if reuse_jupyter:
+                    venv.append("--system-site-packages")
+                subprocess.run(venv + [str(version)], check=True, stdout=sys.stderr)
                 python = version / "bin/python"
-                progress("jupyter", "Installing the Jupyter kernel (ipykernel, ipywidgets)")
-                subprocess.run([uv, "pip", "install", "--python", str(python), "ipykernel==6.30.1", "ipywidgets==8.1.7"], check=True, stdout=sys.stderr)
+                if reuse_jupyter:
+                    progress("jupyter", "Using the Jupyter kernel already installed on this machine")
+                else:
+                    progress("jupyter", "Installing the Jupyter kernel (ipykernel, ipywidgets)")
+                    subprocess.run([uv, "pip", "install", "--python", str(python)] + [k + "==" + v for k, v in JUPYTER_PINS.items()], check=True, stdout=sys.stderr)
                 if recipe == "pytorch-cu128":
                     progress("gpu", "Checking the GPU with nvidia-smi")
                     subprocess.run(["nvidia-smi"], check=True, timeout=20, stdout=sys.stderr)
-                    progress("numpy", "Installing NumPy")
-                    subprocess.run([uv, "pip", "install", "--python", str(python), "numpy==2.2.6"], check=True, stdout=sys.stderr)
-                    progress("torch", "Installing PyTorch for CUDA 12.8 (several GB; usually under a minute)")
-                    subprocess.run([uv, "pip", "install", "--python", str(python), "torch==2.8.0", "--index-url", "https://download.pytorch.org/whl/cu128"], check=True, stdout=sys.stderr)
+                    if reuse_torch:
+                        progress("torch", "Using PyTorch " + str(base.get("torch")) + " already installed on this machine")
+                    else:
+                        progress("numpy", "Installing NumPy")
+                        subprocess.run([uv, "pip", "install", "--python", str(python), "numpy==2.2.6"], check=True, stdout=sys.stderr)
+                        progress("torch", "Installing PyTorch for CUDA 12.8 (several GB; a minute or more)")
+                        subprocess.run([uv, "pip", "install", "--python", str(python), "torch==" + TORCH_PIN[0], "--index-url", "https://download.pytorch.org/whl/cu128"], check=True, stdout=sys.stderr)
                     progress("gpu-test", "Testing PyTorch on the GPU")
                     subprocess.run([str(python), "-c", "import torch; assert torch.cuda.is_available(); x=torch.ones((32,32),device='cuda'); assert (x@x).sum().item()==32768; torch.cuda.synchronize()"], check=True, timeout=60, stdout=sys.stderr)
                 progress("validate", "Checking that the kernel starts")
                 main({"operation": "validate", "python": str(python)})
-                write(version / "reflect-ready.json", {"recipe": recipe})
+                write(version / "reflect-ready.json", {"recipe": recipe, "systemSitePackages": reuse_jupyter})
                 environment.symlink_to(version, target_is_directory=True)
             except BaseException:
                 shutil.rmtree(version, ignore_errors=True)
