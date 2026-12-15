@@ -271,6 +271,24 @@ fi
       expect(await calls("uv pip install")).toHaveLength(2);
     });
 
+    it("never imports PyTorch for the plain Python recipe (it takes seconds)", async () => {
+      const marker = join(root, "torch-imported");
+      await base({
+        ...machine("2.2.6"),
+        torch: `open(${JSON.stringify(marker)}, "a").close()\n__version__ = "2.8.0+cu128"\nclass version:\n    cuda = "12.8"\n`,
+      });
+      rpc({ operation: "prepare", environment: "py", uv: uv() });
+      await expect(readFile(marker)).rejects.toMatchObject({ code: "ENOENT" });
+      // (control) the GPU recipe does
+      rpc({
+        operation: "prepare",
+        environment: "gpu",
+        uv: uv(),
+        recipe: "pytorch-cu128",
+      });
+      await expect(readFile(marker)).resolves.toBeDefined();
+    });
+
     it("runs a managed environment's kernel with the environment activated", async () => {
       const { python } = rpc({
         operation: "prepare",

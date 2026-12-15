@@ -56,9 +56,11 @@ def unmet(base, pins):
             return "this machine's Python has " + (what + " " + have if have else "no " + what) + ", not " + wanted
     return None
 
-def packages(python):
-    # the versions an interpreter has (a missing package is absent)
-    code = "import importlib, json\nout = {}\nfor m in ('ipykernel', 'ipywidgets', 'jupyter_client', 'numpy', 'torch'):\n    try:\n        x = importlib.import_module(m)\n        out[m] = getattr(x, '__version__', None) or '?'\n        if m == 'torch':\n            out['cuda'] = getattr(getattr(x, 'version', None), 'cuda', None)\n    except Exception:\n        pass\nprint(json.dumps(out))"
+def packages(python, recipe="python"):
+    # the versions an interpreter has (a missing package is absent); torch
+    # and NumPy only for the GPU recipe (importing torch takes seconds)
+    names = ["ipykernel", "ipywidgets", "jupyter_client"] + (["numpy", "torch"] if recipe == "pytorch-cu128" else [])
+    code = "import importlib, json\nout = {}\nfor m in " + repr(names) + ":\n    try:\n        x = importlib.import_module(m)\n        out[m] = getattr(x, '__version__', None) or '?'\n        if m == 'torch':\n            out['cuda'] = getattr(getattr(x, 'version', None), 'cuda', None)\n    except Exception:\n        pass\nprint(json.dumps(out))"
     try:
         result = subprocess.run([str(python), "-c", code], capture_output=True, text=True, timeout=180)
         return json.loads(result.stdout.strip().splitlines()[-1])
@@ -312,7 +314,7 @@ finally:
             if os.path.lexists(environment):
                 raise ValueError("Environment name already exists but is not ready; choose a new environment name")
             started = time.time()
-            base = packages(sys.executable)
+            base = packages(sys.executable, recipe)
             why_not_jupyter = jupyter_unmet(base)
             versions = ROOT / "environment-versions"
             versions.mkdir(exist_ok=True, mode=0o700)
@@ -326,7 +328,7 @@ finally:
                     if system_site_packages:
                         venv.append("--system-site-packages")
                     subprocess.run(venv + [str(version)], check=True, stdout=sys.stderr)
-                    return packages(python) if system_site_packages else {}
+                    return packages(python, recipe) if system_site_packages else {}
                 have = create(why_not_jupyter is None)
                 if why_not_jupyter is None:
                     # what the new environment actually sees: not the packages
@@ -363,7 +365,7 @@ finally:
                     subprocess.run([str(python), "-c", "import torch; assert torch.cuda.is_available(); x=torch.ones((32,32),device='cuda'); assert (x@x).sum().item()==32768; torch.cuda.synchronize()"], check=True, timeout=60, stdout=sys.stderr)
                 progress("validate", "Checking that the kernel starts")
                 # every pin of the recipe, however it was met
-                mismatch = recipe_mismatch(packages(python), recipe)
+                mismatch = recipe_mismatch(packages(python, recipe), recipe)
                 if mismatch:
                     raise RuntimeError("The new environment doesn't have its pinned packages: " + mismatch)
                 main({"operation": "validate", "python": str(python)})
