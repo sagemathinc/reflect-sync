@@ -1,3 +1,14 @@
+/** The exact versions a managed environment gets: the Jupyter packages of
+ * every environment, and the NumPy and PyTorch (with its CUDA) of the
+ * pytorch-cu128 recipe. A machine whose Python already has them gets an
+ * environment that reuses them instead of installing copies (minutes on a
+ * network disk), so an image built for Reflect should carry exactly these:
+ * `reflect jupyter pins --json` reports them for such checks. */
+export const JUPYTER_ENVIRONMENT_PINS = {
+  jupyter: { ipykernel: "6.30.1", ipywidgets: "8.1.7" },
+  "pytorch-cu128": { numpy: "2.2.6", torch: "2.8.0", cuda: "12.8" },
+} as const;
+
 // Shipped with Reflect and installed by content hash. Only Python's standard
 // library is needed by the supervisor; the selected interpreter runs the kernel.
 export const JUPYTER_SUPERVISOR = String.raw`
@@ -28,12 +39,22 @@ def progress(step, message):
 def read(path):
     return json.loads(path.read_text())
 
-# The exact Jupyter packages every environment gets, and the PyTorch build of
-# the GPU recipe. A machine whose Python already has them (e.g. RunPod's
-# PyTorch images) gets an environment that reuses them (system site packages)
-# instead of copying gigabytes, which takes minutes on a network disk.
-JUPYTER_PINS = {"ipykernel": "6.30.1", "ipywidgets": "8.1.7"}
-TORCH_PIN = ("2.8.0", "12.8")
+# See JUPYTER_ENVIRONMENT_PINS (jupyter-supervisor.ts).
+JUPYTER_PINS = ${JSON.stringify(JUPYTER_ENVIRONMENT_PINS.jupyter)}
+TORCH_PINS = ${JSON.stringify(JUPYTER_ENVIRONMENT_PINS["pytorch-cu128"])}
+
+def unmet(base, pins):
+    # why the machine's packages can't be reused (None: they can)
+    for package, wanted in pins.items():
+        if package == "numpy":
+            continue  # torch brings its own; the pin is for a fresh install
+        have = base.get(package)
+        if package == "torch" and have:
+            have = have.split("+")[0]
+        if have != wanted:
+            what = "CUDA" if package == "cuda" else package
+            return "this machine's Python has " + (what + " " + have if have else "no " + what) + ", not " + wanted
+    return None
 
 def base_packages():
     code = "import importlib, json\nout = {}\nfor m in ('ipykernel', 'ipywidgets', 'torch'):\n    try:\n        x = importlib.import_module(m)\n        out[m] = getattr(x, '__version__', None)\n        if m == 'torch':\n            out['cuda'] = getattr(getattr(x, 'version', None), 'cuda', None)\n    except Exception:\n        pass\nprint(json.dumps(out))"
@@ -267,9 +288,12 @@ finally:
                 return {"python": str(python), "environment": environment.name}
             if os.path.lexists(environment):
                 raise ValueError("Environment name already exists but is not ready; choose a new environment name")
+            started = time.time()
             base = base_packages()
-            reuse_jupyter = all(base.get(k) == v for k, v in JUPYTER_PINS.items())
-            reuse_torch = reuse_jupyter and recipe == "pytorch-cu128" and str(base.get("torch") or "").split("+")[0] == TORCH_PIN[0] and base.get("cuda") == TORCH_PIN[1]
+            jupyter_unmet = unmet(base, JUPYTER_PINS)
+            torch_unmet = jupyter_unmet or unmet(base, TORCH_PINS)
+            reuse_jupyter = jupyter_unmet is None
+            reuse_torch = recipe == "pytorch-cu128" and torch_unmet is None
             versions = ROOT / "environment-versions"
             versions.mkdir(exist_ok=True, mode=0o700)
             version = versions / (environment.name + "-" + str(uuid.uuid4()))
@@ -284,7 +308,9 @@ finally:
                 if reuse_jupyter:
                     progress("jupyter", "Using the Jupyter kernel already installed on this machine")
                 else:
-                    progress("jupyter", "Installing the Jupyter kernel (ipykernel, ipywidgets)")
+                    # said, not silent: a machine that stopped matching makes
+                    # every new environment slow
+                    progress("jupyter", "Installing the Jupyter kernel (" + jupyter_unmet + ", so it can't be reused)")
                     subprocess.run([uv, "pip", "install", "--python", str(python)] + [k + "==" + v for k, v in JUPYTER_PINS.items()], check=True, stdout=sys.stderr)
                 if recipe == "pytorch-cu128":
                     progress("gpu", "Checking the GPU with nvidia-smi")
@@ -293,14 +319,16 @@ finally:
                         progress("torch", "Using PyTorch " + str(base.get("torch")) + " already installed on this machine")
                     else:
                         progress("numpy", "Installing NumPy")
-                        subprocess.run([uv, "pip", "install", "--python", str(python), "numpy==2.2.6"], check=True, stdout=sys.stderr)
-                        progress("torch", "Installing PyTorch for CUDA 12.8 (several GB; a minute or more)")
-                        subprocess.run([uv, "pip", "install", "--python", str(python), "torch==" + TORCH_PIN[0], "--index-url", "https://download.pytorch.org/whl/cu128"], check=True, stdout=sys.stderr)
+                        subprocess.run([uv, "pip", "install", "--python", str(python), "numpy==" + TORCH_PINS["numpy"]], check=True, stdout=sys.stderr)
+                        progress("torch", "Installing PyTorch " + TORCH_PINS["torch"] + " for CUDA " + TORCH_PINS["cuda"] + " (" + torch_unmet + "; several GB, minutes on a slow disk)")
+                        subprocess.run([uv, "pip", "install", "--python", str(python), "torch==" + TORCH_PINS["torch"], "--index-url", "https://download.pytorch.org/whl/cu128"], check=True, stdout=sys.stderr)
                     progress("gpu-test", "Testing PyTorch on the GPU")
                     subprocess.run([str(python), "-c", "import torch; assert torch.cuda.is_available(); x=torch.ones((32,32),device='cuda'); assert (x@x).sum().item()==32768; torch.cuda.synchronize()"], check=True, timeout=60, stdout=sys.stderr)
                 progress("validate", "Checking that the kernel starts")
                 main({"operation": "validate", "python": str(python)})
-                write(version / "reflect-ready.json", {"recipe": recipe, "systemSitePackages": reuse_jupyter})
+                seconds = round(time.time() - started, 1)
+                write(version / "reflect-ready.json", {"recipe": recipe, "systemSitePackages": reuse_jupyter, "reused": {"jupyter": reuse_jupyter, "torch": reuse_torch}, "setupSeconds": seconds})
+                sys.stderr.write("reflect: environment " + environment.name + " ready in " + str(seconds) + " s (reused: jupyter=" + str(reuse_jupyter) + ", torch=" + str(reuse_torch) + ")\n")
                 environment.symlink_to(version, target_is_directory=True)
             except BaseException:
                 shutil.rmtree(version, ignore_errors=True)

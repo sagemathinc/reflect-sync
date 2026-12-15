@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -51,23 +51,28 @@ fi
         await writeFile(join(stubs, name, "__init__.py"), source);
       }
     }
+    let stderr = "";
     function rpc(request: object) {
-      return JSON.parse(
-        execFileSync("python3", [helper], {
-          env: {
-            ...process.env,
-            HOME: root,
-            CALLS: log,
-            PATH: `${join(root, "bin")}:${process.env.PATH}`,
-            PYTHONPATH: stubs,
-          },
-          input: JSON.stringify(request),
-          timeout: 20000,
-          encoding: "utf8",
-          stdio: ["pipe", "pipe", "ignore"],
-        }),
-      );
+      const result = spawnSync("python3", [helper], {
+        env: {
+          ...process.env,
+          HOME: root,
+          CALLS: log,
+          PATH: `${join(root, "bin")}:${process.env.PATH}`,
+          PYTHONPATH: stubs,
+        },
+        input: JSON.stringify(request),
+        timeout: 20000,
+        encoding: "utf8",
+      });
+      stderr = result.stderr;
+      return JSON.parse(result.stdout);
     }
+    const progress = () =>
+      stderr
+        .split("\n")
+        .filter((line) => line.startsWith("REFLECT-PROGRESS "))
+        .map((line) => JSON.parse(line.slice("REFLECT-PROGRESS ".length)));
     async function calls(prefix: string) {
       return (await readFile(log, "utf8"))
         .split("\n")
@@ -96,10 +101,15 @@ fi
       const ready = JSON.parse(
         await readFile(join(result.python, "../../reflect-ready.json"), "utf8"),
       );
-      expect(ready).toEqual({
+      expect(ready).toMatchObject({
         recipe: "pytorch-cu128",
         systemSitePackages: true,
+        reused: { jupyter: true, torch: true },
       });
+      expect(typeof ready.setupSeconds).toBe("number");
+      expect(stderr).toMatch(
+        /environment gpu ready in [\d.]+ s \(reused: jupyter=True, torch=True\)/,
+      );
     });
 
     it("(control) installs everything on a machine without them, in an isolated environment", async () => {
@@ -116,6 +126,14 @@ fi
       expect(uvCalls.slice(1).join("\n")).toMatch(
         /ipykernel==6.30.1 ipywidgets==8.1.7[^]*numpy==2.2.6[^]*torch==2.8.0/,
       );
+      // the slow path says why it was taken
+      const messages = progress().map((p) => p.message);
+      expect(messages).toContain(
+        "Installing the Jupyter kernel (this machine's Python has ipykernel 6.29.0, not 6.30.1, so it can't be reused)",
+      );
+      expect(
+        messages.find((m) => m.startsWith("Installing PyTorch")),
+      ).toContain("ipykernel 6.29.0, not 6.30.1");
     });
 
     it("(control) reuses the machine's Jupyter but installs PyTorch when its build differs", async () => {
@@ -135,6 +153,9 @@ fi
       expect(uvCalls[0]).toContain("--system-site-packages");
       expect(uvCalls.join("\n")).not.toContain("ipykernel==");
       expect(uvCalls.join("\n")).toContain("torch==2.8.0");
+      expect(progress().find((p) => p.step === "torch")?.message).toContain(
+        "this machine's Python has CUDA 12.6, not 12.8",
+      );
     });
 
     it("runs a managed environment's kernel with the environment activated", async () => {

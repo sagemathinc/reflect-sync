@@ -157,3 +157,11 @@ it("reports setup steps to --progress-file, ending with registration", async () 
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+it("reports the exact versions a managed environment gets", async () => {
+  await run("pins", "--json");
+  expect(JSON.parse(stdout)).toEqual({
+    jupyter: { ipykernel: "6.30.1", ipywidgets: "8.1.7" },
+    "pytorch-cu128": { numpy: "2.2.6", torch: "2.8.0", cuda: "12.8" },
+  });
+});
