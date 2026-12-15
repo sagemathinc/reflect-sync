@@ -56,8 +56,15 @@ jupyter console --kernel reflect-gpu
 ```
 
 `setup` downloads pinned uv 0.8.22 with a compiled-in SHA256, uploads it using a
-second content hash check, and prepares an isolated user-owned environment with
-ipykernel 6.30.1 and ipywidgets 8.1.7. Linux x86_64 and aarch64 bootstrap artifacts
+second content hash check, and prepares a user-owned environment with
+ipykernel 6.30.1 and ipywidgets 8.1.7 (`reflect jupyter pins` lists the exact
+versions). If the machine's Python already has exactly these versions, the
+environment is made with `--system-site-packages` and reuses them, so it also
+sees the other packages of that Python; otherwise it is isolated and they are
+installed. The GPU recipe likewise reuses a matching PyTorch for CUDA 12.8.
+Either way the finished environment is checked to have every pin, it has its
+own pip, and its kernel runs with it activated, so `pip install` in a notebook
+installs into it. Linux x86_64 and aarch64 bootstrap artifacts
 are provided; the live validation environment is Ubuntu 24.04 x86_64.
 No sudo or system package modifications occur. Python 3 is used if present;
 otherwise uv installs a private Python 3.12.11 runtime. Preparation requires HTTPS

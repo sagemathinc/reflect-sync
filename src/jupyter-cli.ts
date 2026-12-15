@@ -17,6 +17,7 @@ import {
   assertJupyterNameAvailable,
 } from "./jupyter.js";
 import { jupyterSshAliases } from "./jupyter-ssh.js";
+import { JUPYTER_ENVIRONMENT_PINS } from "./jupyter-supervisor.js";
 
 export function registerJupyterCommands(program: Command): void {
   const jupyter = program
@@ -28,6 +29,29 @@ export function registerJupyterCommands(program: Command): void {
   const environments = jupyter
     .command("environment")
     .description("Manage remote Python environments");
+  jupyter
+    .command("pins")
+    .description(
+      "The exact package versions a managed environment gets; a machine whose Python has them is set up in seconds",
+    )
+    .option("--json", "emit JSON instead of a table")
+    .action((opts) => {
+      if (opts.json) output(JUPYTER_ENVIRONMENT_PINS, true, "Jupyter Pins");
+      else
+        process.stdout.write(
+          table(
+            "Jupyter Pins",
+            ["Recipe", "Package", "Version"],
+            Object.entries(JUPYTER_ENVIRONMENT_PINS).flatMap(([recipe, pins]) =>
+              Object.entries(pins).map(([pkg, version]) => [
+                recipe,
+                pkg,
+                version,
+              ]),
+            ),
+          ) + "\n",
+        );
+    });
   jupyter
     .command("ssh-targets")
     .option("--json", "emit JSON instead of a table")

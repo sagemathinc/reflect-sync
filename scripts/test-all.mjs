@@ -15,7 +15,30 @@ const result = spawnSync(
 );
 
 if (result.error) throw result.error;
-if (result.status !== 0) process.exit(result.status ?? 1);
+if (result.status !== 0) {
+  // the JSON reporter replaces the console one: name what failed
+  try {
+    const failed = JSON.parse(await readFile(report, "utf8"));
+    for (const file of failed.testResults ?? []) {
+      for (const test of file.assertionResults ?? []) {
+        if (test.status !== "failed") continue;
+        console.error(
+          `FAILED ${path.relative(root, file.name)} > ${test.fullName}`,
+        );
+        for (const message of test.failureMessages ?? [])
+          console.error(`  ${message.split("\n").slice(0, 8).join("\n  ")}`);
+      }
+      if (file.status === "failed" && !(file.assertionResults ?? []).length)
+        console.error(
+          `FAILED ${path.relative(root, file.name)}: ${file.message ?? ""}`,
+        );
+    }
+  } catch {
+    // no report: vitest's own output above says why
+  }
+  await rm(report, { force: true });
+  process.exit(result.status ?? 1);
+}
 
 try {
   const actual = JSON.parse(await readFile(report, "utf8"));
